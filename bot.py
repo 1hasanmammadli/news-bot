@@ -7,7 +7,6 @@ from flask import Flask
 from google import genai
 from telegram import Bot
 
-# Render üçün fake veb-server
 app = Flask(__name__)
 
 @app.route('/')
@@ -18,7 +17,6 @@ def run_flask():
     port = int(os.environ.get("PORT", 8080))
     app.run(host='0.0.0.0', port=port)
 
-# Bot məlumatları
 NEWS_API_KEY = "4be4ce5168dc431ca9d8fc0e4147ac89"
 GEMINI_API_KEY = "AQ.Ab8RN6JPr3_j81fq_y2UDqxPmgUqcNhQdB3M3vyFv9ZqPP85Dg"
 TELEGRAM_BOT_TOKEN = "8658105684:AAFb5GpoY-MAJSbreqC-K1yFVl7jYGpnpXA"
@@ -51,19 +49,20 @@ def summarize_and_categorize(news_data):
     {news_data}
     """
     
-    # Modellər sırası (biri alınmazsa digərinə keçsin)
-    models = ["gemini-1.5-flash", "gemini-1.5-pro"]
+    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
     
     for model_name in models:
         for attempt in range(2):
             try:
-                chat = client.chats.create(model=model_name)
-                response = chat.send_message(prompt)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt
+                )
                 if response.text:
                     return response.text
             except Exception as e:
                 print(f"Gemini API xətası ({model_name}, cəhd {attempt + 1}): {e}")
-                time.sleep(10) # API-nin dincəlməsi üçün 10 saniyə gözləyir
+                time.sleep(5)
             
     return "Təəssüf ki, AI servisləri müvəqqəti məşğul olduğu üçün xəbərlər emal edilə bilmədi."
 
@@ -88,15 +87,12 @@ async def send_daily_news():
         print("Heç bir xəbər tapılmadı.")
 
 async def main():
-    # Flask serverini arxa fonda başlat
     server_thread = Thread(target=run_flask)
     server_thread.daemon = True
     server_thread.start()
     
-    # İşə düşən kimi dərhal 1 dəfə xəbər göndər
     await send_daily_news()
     
-    # Hər 24 saatdan bir təkrar et
     while True:
         await asyncio.sleep(86400)
         await send_daily_news()
