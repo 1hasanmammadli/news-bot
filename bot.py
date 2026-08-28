@@ -7,7 +7,7 @@ from flask import Flask
 from google import genai
 from telegram import Bot
 
-# Render üçün fake veb-server 
+# Render üçün fake veb-server
 app = Flask(__name__)
 
 @app.route('/')
@@ -51,14 +51,19 @@ def summarize_and_categorize(news_data):
     {news_data}
     """
     
-    for attempt in range(3):
-        try:
-            chat = client.chats.create(model="gemini-2.0-flash")
-            response = chat.send_message(prompt)
-            return response.text
-        except Exception as e:
-            print(f"Gemini API xətası (Cəhd {attempt + 1}): {e}")
-            time.sleep(5)
+    # Modellər sırası (biri alınmazsa digərinə keçsin)
+    models = ["gemini-1.5-flash", "gemini-1.5-pro"]
+    
+    for model_name in models:
+        for attempt in range(2):
+            try:
+                chat = client.chats.create(model=model_name)
+                response = chat.send_message(prompt)
+                if response.text:
+                    return response.text
+            except Exception as e:
+                print(f"Gemini API xətası ({model_name}, cəhd {attempt + 1}): {e}")
+                time.sleep(10) # API-nin dincəlməsi üçün 10 saniyə gözləyir
             
     return "Təəssüf ki, AI servisləri müvəqqəti məşğul olduğu üçün xəbərlər emal edilə bilmədi."
 
