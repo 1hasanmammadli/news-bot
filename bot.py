@@ -7,7 +7,7 @@ from flask import Flask
 from google import genai
 from telegram import Bot
 
-# Render üçün fake veb-server
+# Render üçün fake veb-server 
 app = Flask(__name__)
 
 @app.route('/')
