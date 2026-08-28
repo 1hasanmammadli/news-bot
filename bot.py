@@ -1,10 +1,24 @@
 import asyncio
 import requests
-import schedule
 import time
+import os
+from threading import Thread
+from flask import Flask
 from google import genai
 from telegram import Bot
 
+# Render üçün fake veb-server
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Bot 24/7 aktivdir!"
+
+def run_flask():
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host='0.0.0.0', port=port)
+
+# Bot məlumatları
 NEWS_API_KEY = "4be4ce5168dc431ca9d8fc0e4147ac89"
 GEMINI_API_KEY = "AQ.Ab8RN6JPr3_j81fq_y2UDqxPmgUqcNhQdB3M3vyFv9ZqPP85Dg"
 TELEGRAM_BOT_TOKEN = "8658105684:AAFb5GpoY-MAJSbreqC-K1yFVl7jYGpnpXA"
@@ -37,7 +51,6 @@ def summarize_and_categorize(news_data):
     {news_data}
     """
     
-    # API 503 versə, 3 dəfə yenidən cəhd edəcək
     for attempt in range(3):
         try:
             chat = client.chats.create(model="gemini-2.0-flash")
@@ -45,7 +58,7 @@ def summarize_and_categorize(news_data):
             return response.text
         except Exception as e:
             print(f"Gemini API xətası (Cəhd {attempt + 1}): {e}")
-            time.sleep(5)  # 5 saniyə gözləyib yenidən cəhd edir
+            time.sleep(5)
             
     return "Təəssüf ki, AI servisləri müvəqqəti məşğul olduğu üçün xəbərlər emal edilə bilmədi."
 
@@ -69,18 +82,19 @@ async def send_daily_news():
     else:
         print("Heç bir xəbər tapılmadı.")
 
-def run_schedule():
-    asyncio.run(send_daily_news())
+async def main():
+    # Flask serverini arxa fonda başlat
+    server_thread = Thread(target=run_flask)
+    server_thread.daemon = True
+    server_thread.start()
+    
+    # İşə düşən kimi dərhal 1 dəfə xəbər göndər
+    await send_daily_news()
+    
+    # Hər 24 saatdan bir təkrar et
+    while True:
+        await asyncio.sleep(86400)
+        await send_daily_news()
 
-# İşə düşən kimi 1 dəfə yoxlayır:
-run_schedule()
-
-# Hər gün səhər 08:00-da avtomatik işləyir:
-schedule.every().day.at("08:00").do(run_schedule)
-
-while True:
-    try:
-        schedule.run_pending()
-    except Exception as e:
-        print(f"Dövrə xətası: {e}")
-    time.sleep(60)
+if __name__ == "__main__":
+    asyncio.run(main())
