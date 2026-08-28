@@ -15,16 +15,20 @@ bot = Bot(token=TELEGRAM_BOT_TOKEN)
 
 def get_latest_news():
     url = f"https://newsapi.org/v2/top-headlines?language=en&pageSize=15&apiKey={NEWS_API_KEY}"
-    response = requests.get(url).json()
-    articles = response.get("articles", [])
-    
-    raw_text = ""
-    for article in articles:
-        title = article.get("title", "")
-        desc = article.get("description", "")
-        if title:
-            raw_text += f"- Title: {title}\n  Description: {desc}\n\n"
-    return raw_text
+    try:
+        response = requests.get(url, timeout=10).json()
+        articles = response.get("articles", [])
+        
+        raw_text = ""
+        for article in articles:
+            title = article.get("title", "")
+            desc = article.get("description", "")
+            if title:
+                raw_text += f"- Title: {title}\n  Description: {desc}\n\n"
+        return raw_text
+    except Exception as e:
+        print(f"Xəbər gətirərkən xəta: {e}")
+        return ""
 
 def summarize_and_categorize(news_data):
     prompt = f"""
@@ -33,10 +37,17 @@ def summarize_and_categorize(news_data):
     {news_data}
     """
     
-    # Çat interfeysi üzərindən çağırış edirik (xəbərdarlığın qarşısını alır)
-    chat = client.chats.create(model="gemini-3.6-flash")
-    response = chat.send_message(prompt)
-    return response.text
+    # API 503 versə, 3 dəfə yenidən cəhd edəcək
+    for attempt in range(3):
+        try:
+            chat = client.chats.create(model="gemini-2.0-flash")
+            response = chat.send_message(prompt)
+            return response.text
+        except Exception as e:
+            print(f"Gemini API xətası (Cəhd {attempt + 1}): {e}")
+            time.sleep(5)  # 5 saniyə gözləyib yenidən cəhd edir
+            
+    return "Təəssüf ki, AI servisləri müvəqqəti məşğul olduğu üçün xəbərlər emal edilə bilmədi."
 
 async def send_daily_news():
     print("Xəbərlər gətirilir...")
@@ -46,23 +57,30 @@ async def send_daily_news():
         summary = summarize_and_categorize(raw_news)
         print("Telegram-a mesaj göndərilir...")
         
-        if len(summary) > 4000:
-            for i in range(0, len(summary), 4000):
-                await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=summary[i:i+4000])
-        else:
-            await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=summary)
-            
-        print("Xəbərlər uğurla göndərildi!")
+        try:
+            if len(summary) > 4000:
+                for i in range(0, len(summary), 4000):
+                    await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=summary[i:i+4000])
+            else:
+                await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=summary)
+            print("Xəbərlər uğurla göndərildi!")
+        except Exception as e:
+            print(f"Telegram mesaj göndərmə xətası: {e}")
+    else:
+        print("Heç bir xəbər tapılmadı.")
 
 def run_schedule():
     asyncio.run(send_daily_news())
 
-# Dərhal yoxlamaq üçün 1 dəfə icra olunur:
+# İşə düşən kimi 1 dəfə yoxlayır:
 run_schedule()
 
-# Hər gün səhər 08:00-da avtomatik işləyəcək:
+# Hər gün səhər 08:00-da avtomatik işləyir:
 schedule.every().day.at("08:00").do(run_schedule)
 
 while True:
-    schedule.run_pending()
+    try:
+        schedule.run_pending()
+    except Exception as e:
+        print(f"Dövrə xətası: {e}")
     time.sleep(60)
