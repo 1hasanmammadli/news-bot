@@ -310,6 +310,7 @@ ACCESS_DENIED_TEXT = (
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    logger.info("start_command çağırıldı (user_id=%s, args=%s)", user_id, context.args)
 
     if not is_allowed(user_id):
         # Deep-link vasitəsilə invite token gəlibmi? (t.me/BotAdi?start=TOKEN)
@@ -401,6 +402,17 @@ async def revoke_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Update emalı zamanı xəta: %s", context.error, exc_info=context.error)
+
+
+async def process_update_safe(update: Update):
+    """process_update-i loglama ilə əhatələyir ki, heç nə səssizcə itməsin."""
+    logger.info("Update emalı BAŞLADI (update_id=%s)", update.update_id)
+    try:
+        await tg_app.process_update(update)
+    except Exception:
+        logger.exception("process_update daxilində tutulmamış xəta (update_id=%s)", update.update_id)
+    else:
+        logger.info("Update emalı BİTDİ (update_id=%s)", update.update_id)
 
 
 # --------------------------------------------------------------------------
@@ -516,11 +528,16 @@ def telegram_webhook():
         return "Bad Request", 400
 
     update = Update.de_json(update_json, tg_app.bot)
+    logger.info("Webhook-dan update qəbul edildi (update_id=%s)", update.update_id)
 
-    future = asyncio.run_coroutine_threadsafe(tg_app.process_update(update), _loop)
+    future = asyncio.run_coroutine_threadsafe(process_update_safe(update), _loop)
 
     def _log_exception(fut):
-        exc = fut.exception()
+        try:
+            exc = fut.exception()
+        except Exception as callback_exc:
+            logger.error("Future nəticəsi oxunarkən xəta: %s", callback_exc)
+            return
         if exc:
             logger.error("Update emalı zamanı gözlənilməyən xəta: %s", exc, exc_info=exc)
 
