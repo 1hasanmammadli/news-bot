@@ -1,6 +1,5 @@
 """
-AI Xəbər Botu — Telegram + Gemini (canlı internet axtarışı olmadan,
-modelin öz bilikləri əsasında)
+AI Xəbər Botu — Telegram + Grok (xAI) canlı veb axtarışı ilə
 =============================================================
 
 Xüsusiyyətlər:
@@ -10,6 +9,8 @@ Xüsusiyyətlər:
   - Admin əmrləri: /invite, /users, /revoke
   - Hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə
     avtomatik xülasə göndərilir
+  - Grok-un daxili Web Search aləti ilə CANLI internet axtarışı —
+    xülasələr ən son (bugünkü/dünənki) hadisələrə əsaslanır
   - Tək event loop (background thread) + Flask webhook inteqrasiyası,
     fork-dan sonra (preload_app aktiv olan mühitlərdə) loop-un özünü
     avtomatik sağaltması ilə
@@ -22,7 +23,7 @@ neçə dəfə göndərər:
     gunicorn --workers 1 --threads 4 --timeout 120 bot:app
 
 Lazımi mühit dəyişənləri (Render > Environment):
-    GEMINI_API_KEY          - Gemini API açarı
+    XAI_API_KEY             - console.x.ai-dan alınan Grok API açarı
     TELEGRAM_BOT_TOKEN      - BotFather-dan alınan token
     TELEGRAM_WEBHOOK_SECRET - özünüz seçdiyiniz təsadüfi uzun sətir
                               (məs: `openssl rand -hex 24` ilə yaradın)
@@ -33,6 +34,8 @@ Lazımi mühit dəyişənləri (Render > Environment):
                               olunacaq kateqoriya, default: cat_azerbaijan
     ALLOWED_USERS_FILE      - (könüllü) icazəli istifadəçilərin
                               saxlandığı fayl, default: allowed_users.json
+    GROK_MODEL              - (könüllü) istifadə olunacaq Grok modeli,
+                              default: grok-4.6
 
 QEYD: Render-in pulsuz planında disk müvəqqətidir (hər yenidən
 deploy-da silinir). Əgər icazəli istifadəçi siyahısının deploylar
@@ -63,7 +66,9 @@ from telegram.ext import (
     ContextTypes,
 )
 from telegram.error import TelegramError
-from google import genai
+from xai_sdk import Client as XAIClient
+from xai_sdk.chat import user as xai_user
+from xai_sdk.tools import web_search
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -79,7 +84,7 @@ logger = logging.getLogger("news_bot")
 # --------------------------------------------------------------------------
 # Mühit dəyişənləri və fail-fast yoxlama
 # --------------------------------------------------------------------------
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+XAI_API_KEY = os.environ.get("XAI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET")
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # məs: https://xyz.onrender.com/telegram
@@ -87,9 +92,10 @@ ADMIN_USER_ID_RAW = os.environ.get("ADMIN_USER_ID")
 DEFAULT_CATEGORY = os.environ.get("DEFAULT_CATEGORY", "cat_azerbaijan")
 ALLOWED_USERS_FILE = Path(os.environ.get("ALLOWED_USERS_FILE", "allowed_users.json"))
 INVITE_TTL_MINUTES = int(os.environ.get("INVITE_TTL_MINUTES", "60"))
+GROK_MODEL = os.environ.get("GROK_MODEL", "grok-4.6")
 
 _required = {
-    "GEMINI_API_KEY": GEMINI_API_KEY,
+    "XAI_API_KEY": XAI_API_KEY,
     "TELEGRAM_BOT_TOKEN": TELEGRAM_BOT_TOKEN,
     "TELEGRAM_WEBHOOK_SECRET": TELEGRAM_WEBHOOK_SECRET,
     "WEBHOOK_URL": WEBHOOK_URL,
@@ -108,7 +114,7 @@ except ValueError:
     raise RuntimeError("ADMIN_USER_ID rəqəm olmalıdır (Telegram numeric user id).")
 
 # --------------------------------------------------------------------------
-# Kateqoriyalar (bbc.com səhvi düzəldildi)
+# Kateqoriyalar
 # --------------------------------------------------------------------------
 CATEGORIES = {
     "cat_azerbaijan": {
@@ -229,43 +235,46 @@ def consume_invite_token(token: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# Gemini ilə xəbər xülasəsi
+# Grok (xAI) ilə xəbər xülasəsi — canlı Web Search aləti ilə
 # --------------------------------------------------------------------------
-_gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+_xai_client = XAIClient(api_key=XAI_API_KEY)
 
 
 def _fetch_news_summary_sync(category_key: str) -> str | None:
-    """Sinxron Gemini çağırışı. Yalnız asyncio.to_thread() vasitəsilə çağırılmalıdır."""
+    """Sinxron Grok çağırışı. Yalnız asyncio.to_thread() vasitəsilə çağırılmalıdır."""
     cat_info = CATEGORIES.get(category_key, CATEGORIES["cat_world"])
     cat_name = cat_info["name"]
     domains = cat_info["domains"]
 
     prompt = (
-        f"Sən bir xəbər analitikisən. Bildiyin son məlumatlara əsaslanaraq "
-        f"'{cat_name}' kateqoriyası üzrə vacib mövzuları və inkişafları xülasə et.\n\n"
-        f"Adətən bu mənbələrdə işıqlandırılan mövzu tipinə fokuslan: {domains}.\n\n"
-        "QEYD: Bu bot hazırda canlı internet axtarışı etmir, ona görə cavabın "
-        "sənin öz bildiyin son məlumatlara əsaslanacaq və ən son (bugünkü/dünənki) "
-        "hadisələri əhatə etməyə bilər. Buna görə cavabının əvvəlində qısaca "
-        "bunu bildir, sonra isə bildiyin ən son və əhəmiyyətli mövzuları Azərbaycan "
-        "dilində qısa, aydın bəndlər şəklində təqdim et. Uydurma xəbər və ya "
-        "konkret tarix/rəqəm uydurma — əmin olmadığın məlumatı ehtiyatla, "
-        "ümumi şəkildə ifadə et."
+        f"Sən bir xəbər analitikisən. Veb axtarışı aləti vasitəsilə "
+        f"'{cat_name}' kateqoriyası üzrə son 24-48 saatın ən vacib "
+        f"xəbərlərini və inkişaflarını tap.\n\n"
+        f"Xüsusilə bu mənbələrə fokuslan (mümkün olduqda, amma məhdud "
+        f"deyil): {domains}.\n\n"
+        "Tapdığın məlumatlara əsaslanaraq Azərbaycan dilində qısa, aydın "
+        "bəndlər şəklində xülasə hazırla. Hər bəndin sonunda mənbəni "
+        "(sayt adını) mötərizədə qeyd et, məs: (report.az). Uydurma xəbər "
+        "yaratma — yalnız faktiki tapdığın məlumatlardan istifadə et. Əgər "
+        "müəyyən bir mövzuda etibarlı məlumat tapa bilmirsənsə, bunu "
+        "bildir və o mövzunu keç."
     )
 
     try:
-        response = _gemini_client.models.generate_content(
-            model="gemini-3.6-flash",
-            contents=prompt,
+        chat = _xai_client.chat.create(
+            model=GROK_MODEL,
+            tools=[web_search()],
         )
-        return response.text
+        chat.append(xai_user(prompt))
+        response = chat.sample()
+        return response.content
     except Exception:
-        logger.exception("Gemini API xətası (kateqoriya=%s)", category_key)
+        logger.exception("Grok API xətası (kateqoriya=%s)", category_key)
         return None
 
 
 async def get_news_summary_by_category(category_key: str) -> str | None:
-    """Sinxron Gemini çağırışını ayrı thread-də işə salır ki, event loop bloklanmasın."""
+    """Sinxron Grok çağırışını ayrı thread-də işə salır ki, event loop bloklanmasın."""
     return await asyncio.to_thread(_fetch_news_summary_sync, category_key)
 
 
