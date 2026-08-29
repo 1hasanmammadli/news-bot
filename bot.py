@@ -1,26 +1,16 @@
 import os
-import asyncio
 import logging
-import pytz
-from flask import Flask, request
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 from google import genai
-from apscheduler.schedulers.background import BackgroundScheduler
 
 logging.basicConfig(level=logging.INFO)
 
-app = Flask(__name__)
-
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-# Telegram Application quraşdırılması
-tg_app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-
-# Qlobal Event Loop-u əvvəlcədən yaradırıq və saxlayırıq
-bot_loop = asyncio.new_event_loop()
+# Render tərəfindən verilən Xarici URL (məsələn: https://news-bot-vg5m.onrender.com)
+RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL")
 
 CATEGORIES = {
     "cat_azerbaijan": {
@@ -117,39 +107,21 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await query.edit_message_text(text, reply_markup=get_main_keyboard(), disable_web_page_preview=True)
 
-tg_app.add_handler(CommandHandler("start", start_command))
-tg_app.add_handler(CallbackQueryHandler(button_click))
+def main():
+    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-# Botu işə salmaq üçün async funksiya
-async def post_init():
-    await tg_app.initialize()
-    await tg_app.start()
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CallbackQueryHandler(button_click))
 
-asyncio.set_event_loop(bot_loop)
-bot_loop.run_until_complete(post_init())
-
-baku_tz = pytz.timezone('Asia/Baku')
-scheduler = BackgroundScheduler(daemon=True)
-scheduler.start()
-
-@app.route('/')
-def home():
-    return "Bot və Kateqoriya sistemi aktivdir!"
-
-@app.route('/telegram', methods=['POST'])
-def telegram_webhook():
-    update_json = request.get_json(force=True)
-    update = Update.de_json(update_json, tg_app.bot)
+    port = int(os.environ.get("PORT", 10000))
     
-    # Gələn update-i qlobal loop vasitəsilə təhlükəsiz şəkildə işlədirik
-    future = asyncio.run_coroutine_threadsafe(tg_app.process_update(update), bot_loop)
-    try:
-        future.result(timeout=25) # 25 saniyə gözləyirik
-    except Exception as e:
-        logging.error(f"Update işlənərkən xəta baş verdi: {e}")
-    
-    return "OK", 200
+    # Render-də birbaşa qüsursuz işləyən webhook quraşdırması
+    application.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        webhook_url=f"{RENDER_EXTERNAL_URL}/telegram",
+        url_path="telegram"
+    )
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    main()
