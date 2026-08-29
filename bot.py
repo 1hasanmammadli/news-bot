@@ -73,7 +73,7 @@ def get_news_summary_by_category(category_key):
     try:
         ai_client = genai.Client(api_key=GEMINI_API_KEY)
         response = ai_client.models.generate_content(
-            model="gemini-2.0-flash",  # Model yeniləndi
+            model="gemini-3.6-flash",  # Ən son tələb olunan model
             contents=prompt,
             config={
                 'tools': [{'google_search': {}}]
@@ -139,7 +139,7 @@ def telegram_webhook():
     update_json = request.get_json(force=True)
     update = Update.de_json(update_json, tg_app.bot)
     
-    # Yeni loop yaratmaq əvəzinə qlobal loop-dan istifadə edirik
+    # Qlobal loop vasitəsilə update-ləri işləyirik
     loop.run_until_complete(tg_app.process_update(update))
     
     return "OK", 200
