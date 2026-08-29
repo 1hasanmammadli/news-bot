@@ -3,8 +3,8 @@ import asyncio
 import logging
 import pytz
 from flask import Flask, request
-from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 from google import genai
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -16,9 +16,12 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
+# Telegram Application quraşdırılması
 tg_app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-# Göndərdiyiniz kateqoriyalar və onların əsas mənbə domenləri
+# Qlobal Event Loop-u əvvəlcədən yaradırıq və saxlayırıq
+bot_loop = asyncio.new_event_loop()
+
 CATEGORIES = {
     "cat_azerbaijan": {
         "name": "🇦🇿 Azərbaycan",
@@ -73,7 +76,6 @@ def get_news_summary_by_category(category_key):
 
     try:
         ai_client = genai.Client(api_key=GEMINI_API_KEY)
-        # Google Search Grounding vasitəsilə birbaşa axtarış və xülasə
         response = ai_client.models.generate_content(
             model="gemini-2.5-flash",
             contents=prompt,
@@ -86,11 +88,9 @@ def get_news_summary_by_category(category_key):
         logging.error(f"Gemini API xətası: {e}")
         return None
 
-# Menyunu dinamik şəkildə qururuq
 def get_main_keyboard():
     keyboard = []
     keys = list(CATEGORIES.keys())
-    # Hər sətrə 2 düymə yerləşdiririk
     for i in range(0, len(keys), 2):
         row = [InlineKeyboardButton(CATEGORIES[keys[i]]["name"], callback_data=keys[i])]
         if i + 1 < len(keys):
@@ -110,7 +110,7 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
 
     cat_name = CATEGORIES.get(query.data, {"name": "Xəbər"})["name"]
-    await query.edit_message_text(f"⏳ '{cat_name}' kateqoriyası üzrə ən son xəbər axtarılır...")
+    await query.edit_message_text(f"⏳ '{cat_name}' kateqoriyası üzrə ən son xəbərlər axtarılır...")
     
     summary = get_news_summary_by_category(query.data)
     text = summary if summary else "Xəbərləri almaq mümkün olmadı."
@@ -119,6 +119,14 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 tg_app.add_handler(CommandHandler("start", start_command))
 tg_app.add_handler(CallbackQueryHandler(button_click))
+
+# Botu işə salmaq üçün async funksiya
+async def post_init():
+    await tg_app.initialize()
+    await tg_app.start()
+
+asyncio.set_event_loop(bot_loop)
+bot_loop.run_until_complete(post_init())
 
 baku_tz = pytz.timezone('Asia/Baku')
 scheduler = BackgroundScheduler(daemon=True)
@@ -133,10 +141,12 @@ def telegram_webhook():
     update_json = request.get_json(force=True)
     update = Update.de_json(update_json, tg_app.bot)
     
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(tg_app.process_update(update))
-    loop.close()
+    # Gələn update-i qlobal loop vasitəsilə təhlükəsiz şəkildə işlədirik
+    future = asyncio.run_coroutine_threadsafe(tg_app.process_update(update), bot_loop)
+    try:
+        future.result(timeout=25) # 25 saniyə gözləyirik
+    except Exception as e:
+        logging.error(f"Update işlənərkən xəta baş verdi: {e}")
     
     return "OK", 200
 
