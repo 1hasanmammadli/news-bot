@@ -432,12 +432,23 @@ tg_app.add_error_handler(error_handler)
 _loop = asyncio.new_event_loop()
 
 
+def _loop_exception_handler(loop, context):
+    logger.error("Asyncio loop-un öz exception handler-i: %s", context)
+
+
 def _run_loop_forever():
     asyncio.set_event_loop(_loop)
-    _loop.run_forever()
+    _loop.set_exception_handler(_loop_exception_handler)
+    logger.info("Background event loop thread BAŞLADI (thread=%s, alive=%s)", threading.get_ident(), True)
+    try:
+        _loop.run_forever()
+    except BaseException:
+        logger.exception("Background event loop run_forever() İSTİSNA İLƏ DAYANDI!")
+    finally:
+        logger.error("Background event loop run_forever() SONA ÇATDI — loop artıq tapşırıq qəbul etmir!")
 
 
-_loop_thread = threading.Thread(target=_run_loop_forever, daemon=True)
+_loop_thread = threading.Thread(target=_run_loop_forever, daemon=True, name="bot-event-loop")
 _loop_thread.start()
 
 
@@ -528,7 +539,12 @@ def telegram_webhook():
         return "Bad Request", 400
 
     update = Update.de_json(update_json, tg_app.bot)
-    logger.info("Webhook-dan update qəbul edildi (update_id=%s)", update.update_id)
+    logger.info(
+        "Webhook-dan update qəbul edildi (update_id=%s, loop_thread_alive=%s, loop_running=%s)",
+        update.update_id,
+        _loop_thread.is_alive(),
+        _loop.is_running(),
+    )
 
     future = asyncio.run_coroutine_threadsafe(process_update_safe(update), _loop)
 
