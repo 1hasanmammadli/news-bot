@@ -9,14 +9,16 @@ Xüsusiyyətlər:
   - Admin əmrləri: /invite, /users, /revoke
   - Hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə
     avtomatik xülasə göndərilir
-  - Tək event loop (background thread) + Flask webhook inteqrasiyası
+  - Tək event loop (background thread) + Flask webhook inteqrasiyası,
+    fork-dan sonra (preload_app aktiv olan mühitlərdə) loop-un özünü
+    avtomatik sağaltması ilə
   - Uzun mesajlar Telegram-ın 4096 simvol limitinə görə bölünür
 
 VACİB (Render üçün): Start Command-də mütləq TƏK worker olmalıdır,
 əks halda scheduler hər worker-də ayrıca işləyib eyni mesajı bir
 neçə dəfə göndərər:
 
-    gunicorn --workers 1 --threads 4 --timeout 120 app:app
+    gunicorn --workers 1 --threads 4 --timeout 120 bot:app
 
 Lazımi mühit dəyişənləri (Render > Environment):
     GEMINI_API_KEY          - Gemini API açarı
@@ -41,6 +43,7 @@ hər dəfə yenidən /invite yaratmağa hazır olun.
 
 import os
 import json
+import time
 import asyncio
 import logging
 import secrets
@@ -428,8 +431,22 @@ tg_app.add_error_handler(error_handler)
 
 # --------------------------------------------------------------------------
 # Tək, daimi event loop (background thread) — bütün async əməliyyatlar buradan keçir
+#
+# QEYD: Bəzi mühitlərdə (Render daxil) gunicorn preload_app rejimi ilə işə
+# düşə bilər (açıq şəkildə Start Command-də göstərilməsə belə). Bu halda
+# modul master prosesdə import olunur, background thread orada başlayır,
+# sonra worker fork olunanda həmin thread uşaq prosesə keçmir (fork yalnız
+# fork edən thread-i kopyalayır). Nəticədə _loop "running" görünsə də,
+# faktiki icra edən thread ölü olur və tapşırıqlar sonsuza qədər gözləyir.
+#
+# Bunun qarşısını almaq üçün _ensure_loop_running() hər çağırışdan əvvəl
+# loop-un HƏQİQƏTƏN canlı olduğunu yoxlayır və lazım gələrsə onu (və
+# _startup() nəticəsində qurulan webhook/bot_username kimi vəziyyəti)
+# həmin prosesdə yenidən qurur.
 # --------------------------------------------------------------------------
 _loop = asyncio.new_event_loop()
+_loop_thread: threading.Thread | None = None
+_loop_setup_lock = threading.Lock()
 
 
 def _loop_exception_handler(loop, context):
@@ -439,25 +456,16 @@ def _loop_exception_handler(loop, context):
 def _run_loop_forever():
     asyncio.set_event_loop(_loop)
     _loop.set_exception_handler(_loop_exception_handler)
-    logger.info("Background event loop thread BAŞLADI (thread=%s, alive=%s)", threading.get_ident(), True)
+    logger.info(
+        "Background event loop thread BAŞLADI (thread=%s, pid=%s)",
+        threading.get_ident(), os.getpid(),
+    )
     try:
         _loop.run_forever()
     except BaseException:
         logger.exception("Background event loop run_forever() İSTİSNA İLƏ DAYANDI!")
     finally:
-        logger.error("Background event loop run_forever() SONA ÇATDI — loop artıq tapşırıq qəbul etmir!")
-
-
-_loop_thread = threading.Thread(target=_run_loop_forever, daemon=True, name="bot-event-loop")
-_loop_thread.start()
-
-
-def run_coro(coro, timeout: float | None = None):
-    """Background loop-da bir coroutine işə salır. timeout verilsə nəticəni gözləyir."""
-    future = asyncio.run_coroutine_threadsafe(coro, _loop)
-    if timeout is not None:
-        return future.result(timeout=timeout)
-    return future
+        logger.error("Background event loop run_forever() SONA ÇATDI (pid=%s)", os.getpid())
 
 
 async def _startup():
@@ -468,7 +476,49 @@ async def _startup():
     logger.info("Webhook quruldu: %s (bot: @%s)", WEBHOOK_URL, me.username)
 
 
-run_coro(_startup(), timeout=30)
+def _ensure_loop_running():
+    """Loop thread ölü/yoxdursa (məs. fork-dan sonra) onu təzədən qurub _startup-u işə salır."""
+    global _loop, _loop_thread
+
+    if _loop_thread is not None and _loop_thread.is_alive() and _loop.is_running():
+        return
+
+    with _loop_setup_lock:
+        # Lock alındıqdan sonra bir də yoxlayaq (başqa thread artıq düzəldib ola bilər)
+        if _loop_thread is not None and _loop_thread.is_alive() and _loop.is_running():
+            return
+
+        logger.warning(
+            "Loop thread aktiv deyil (pid=%s, mövcud_thread=%s) — YENİDƏN QURULUR...",
+            os.getpid(), _loop_thread,
+        )
+
+        _loop = asyncio.new_event_loop()
+        _loop_thread = threading.Thread(target=_run_loop_forever, daemon=True, name="bot-event-loop")
+        _loop_thread.start()
+
+        # loop-un run_forever()-ə çatmasını qısa gözləyək
+        for _ in range(100):
+            if _loop.is_running():
+                break
+            time.sleep(0.05)
+
+        fut = asyncio.run_coroutine_threadsafe(_startup(), _loop)
+        fut.result(timeout=30)
+        logger.info("Loop yenidən quruldu və _startup() uğurla bitdi (pid=%s)", os.getpid())
+
+
+def run_coro(coro, timeout: float | None = None):
+    """Background loop-da bir coroutine işə salır. timeout verilsə nəticəni gözləyir."""
+    _ensure_loop_running()
+    future = asyncio.run_coroutine_threadsafe(coro, _loop)
+    if timeout is not None:
+        return future.result(timeout=timeout)
+    return future
+
+
+# Modul import olunanda loop-u dərhal qur (normal, fork olmayan halda bu kifayətdir)
+_ensure_loop_running()
 
 # --------------------------------------------------------------------------
 # Scheduler — hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə göndərir
@@ -539,11 +589,17 @@ def telegram_webhook():
         return "Bad Request", 400
 
     update = Update.de_json(update_json, tg_app.bot)
+
+    # Hər sorğudan əvvəl loop-un HƏQİQƏTƏN canlı olduğunu təsdiqləyirik.
+    # Fork-dan sonra thread ölü olsa belə, bu, onu avtomatik yenidən qurur.
+    _ensure_loop_running()
+
     logger.info(
-        "Webhook-dan update qəbul edildi (update_id=%s, loop_thread_alive=%s, loop_running=%s)",
+        "Webhook-dan update qəbul edildi (update_id=%s, loop_thread_alive=%s, loop_running=%s, pid=%s)",
         update.update_id,
-        _loop_thread.is_alive(),
+        _loop_thread.is_alive() if _loop_thread else None,
         _loop.is_running(),
+        os.getpid(),
     )
 
     future = asyncio.run_coroutine_threadsafe(process_update_safe(update), _loop)
