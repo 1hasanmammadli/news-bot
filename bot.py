@@ -4,7 +4,7 @@ import logging
 import pytz
 from flask import Flask, request
 from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from google import genai
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -61,7 +61,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = (
         "Salam! 🤖 Mən sizin AI Xəbər Botunuzam.\n\n"
         "Hər 3 saatdan bir avtomatik xəbərləri paylaşıram. "
-        "İstədiyiniz an aşağıdakı düymələrdən və ya `/xəbər` əmrindən istifadə edərək xəbər ala bilərsiniz:"
+        "İstədiyiniz an aşağıdakı düymələrdən və ya `/xeber` əmrindən istifadə edərək xəbər ala bilərsiniz:"
     )
     await update.message.reply_text(welcome_text, reply_markup=get_main_keyboard())
 
@@ -91,10 +91,11 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = summary if summary else "Xəbərləri almaq mümkün olmadı."
     await query.edit_message_text(text, reply_markup=get_main_keyboard())
 
-# Handlers — Həm /xeber, həm də /xəbər dəstəklənir
+# Handlers
 tg_app.add_handler(CommandHandler("start", start_command))
 tg_app.add_handler(CommandHandler("xeber", xeber_command))
-tg_app.add_handler(CommandHandler("xəbər", xeber_command))
+# İstifadəçi /xəbər yazdıqda da /xeber funksiyasını tetikləyirik
+tg_app.add_handler(MessageHandler(filters.Regex(r'^/xəbər$'), xeber_command))
 tg_app.add_handler(CallbackQueryHandler(button_click))
 
 # Bakı saat qurşağının təyini və Scheduler
