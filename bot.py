@@ -1,5 +1,6 @@
 """
-AI Xəbər Botu — Telegram + Gemini (Google Search Grounding)
+AI Xəbər Botu — Telegram + Gemini (canlı internet axtarışı olmadan,
+modelin öz bilikləri əsasında)
 =============================================================
 
 Xüsusiyyətlər:
@@ -240,18 +241,22 @@ def _fetch_news_summary_sync(category_key: str) -> str | None:
     domains = cat_info["domains"]
 
     prompt = (
-        f"Son saatlarda baş verən ən son və aktual xəbərləri tap. "
-        f"Axtarışı edərkən xüsusilə bu mənbələrə üstünlük ver: {domains}.\n\n"
-        f"Seçilmiş kateqoriya: {cat_name}\n"
-        "Xəbərləri Azərbaycan dilində qısa, aydın bəndlər şəklində xülasə et "
-        "və hər xəbərin sonuna istifadə etdiyin orijinal mənbənin adını və linkini əlavə et."
+        f"Sən bir xəbər analitikisən. Bildiyin son məlumatlara əsaslanaraq "
+        f"'{cat_name}' kateqoriyası üzrə vacib mövzuları və inkişafları xülasə et.\n\n"
+        f"Adətən bu mənbələrdə işıqlandırılan mövzu tipinə fokuslan: {domains}.\n\n"
+        "QEYD: Bu bot hazırda canlı internet axtarışı etmir, ona görə cavabın "
+        "sənin öz bildiyin son məlumatlara əsaslanacaq və ən son (bugünkü/dünənki) "
+        "hadisələri əhatə etməyə bilər. Buna görə cavabının əvvəlində qısaca "
+        "bunu bildir, sonra isə bildiyin ən son və əhəmiyyətli mövzuları Azərbaycan "
+        "dilində qısa, aydın bəndlər şəklində təqdim et. Uydurma xəbər və ya "
+        "konkret tarix/rəqəm uydurma — əmin olmadığın məlumatı ehtiyatla, "
+        "ümumi şəkildə ifadə et."
     )
 
     try:
         response = _gemini_client.models.generate_content(
-    model="gemini-3.6-flash",
+            model="gemini-3.6-flash",
             contents=prompt,
-            config={"tools": [{"google_search": {}}]},
         )
         return response.text
     except Exception:
