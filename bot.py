@@ -32,7 +32,7 @@ def get_news_summary(prompt="Son saatlarda baş verən mühüm dunya və texnolo
         logging.error(f"Gemini API xətası: {e}")
         return None
 
-# Avtomatik göndəriş üçün funksiya
+# Avtomatik göndəriş funksiyası
 def process_and_send_scheduled():
     print("Avtomatik xəbər tapşırığı işə düşdü...")
     summary = get_news_summary()
@@ -94,7 +94,6 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Handlers
 tg_app.add_handler(CommandHandler("start", start_command))
 tg_app.add_handler(CommandHandler("xeber", xeber_command))
-# İstifadəçi /xəbər yazdıqda da /xeber funksiyasını tetikləyirik
 tg_app.add_handler(MessageHandler(filters.Regex(r'^/xəbər$'), xeber_command))
 tg_app.add_handler(CallbackQueryHandler(button_click))
 
@@ -106,13 +105,18 @@ scheduler.start()
 
 @app.route('/')
 def home():
-    return "Bot və Webhook aktivdir!"
+    return "Bot aktivdir!"
 
-# Webhook endpoint
+# Webhook update-lərini təhlükəsiz emal edən funksiya
+async def main_process_update(update_json):
+    async with tg_app:
+        update = Update.de_json(update_json, tg_app.bot)
+        await tg_app.process_update(update)
+
 @app.route('/telegram', methods=['POST'])
 def telegram_webhook():
-    update = Update.de_json(request.get_json(force=True), tg_app.bot)
-    asyncio.run(tg_app.process_update(update))
+    update_json = request.get_json(force=True)
+    asyncio.run(main_process_update(update_json))
     return "OK", 200
 
 if __name__ == "__main__":
