@@ -12,7 +12,8 @@ logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+# Yeni API açarınızı birbaşa bura yazırıq
+GEMINI_API_KEY = "AQ.Ab8RN6KHeglucSLv-HCZ-cRwJXSLeeHrM8jHkvOssxnns1JX1w"
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 
 # Telegram Application quraşdırılması
@@ -73,7 +74,7 @@ def get_news_summary_by_category(category_key):
     try:
         ai_client = genai.Client(api_key=GEMINI_API_KEY)
         response = ai_client.models.generate_content(
-            model="gemini-3.6-flash",  # Ən son tələb olunan model
+            model="gemini-3.6-flash",
             contents=prompt,
             config={
                 'tools': [{'google_search': {}}]
@@ -139,7 +140,6 @@ def telegram_webhook():
     update_json = request.get_json(force=True)
     update = Update.de_json(update_json, tg_app.bot)
     
-    # Qlobal loop vasitəsilə update-ləri işləyirik
     loop.run_until_complete(tg_app.process_update(update))
     
     return "OK", 200
