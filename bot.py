@@ -73,7 +73,7 @@ def get_news_summary_by_category(category_key):
     try:
         ai_client = genai.Client(api_key=GEMINI_API_KEY)
         response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-2.0-flash",  # Model yeniləndi
             contents=prompt,
             config={
                 'tools': [{'google_search': {}}]
@@ -116,14 +116,14 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 tg_app.add_handler(CommandHandler("start", start_command))
 tg_app.add_handler(CallbackQueryHandler(button_click))
 
-# Asinxron olaraq Telegram tətbiqini işə salan funksiya
+# Qlobal Event Loop (Event loop xətalarını önləmək üçün)
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 async def initialize_bot():
     await tg_app.initialize()
     await tg_app.start()
 
-# Flask işə düşməzdən əvvəl botu initialize edirik
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
 loop.run_until_complete(initialize_bot())
 
 baku_tz = pytz.timezone('Asia/Baku')
@@ -139,11 +139,8 @@ def telegram_webhook():
     update_json = request.get_json(force=True)
     update = Update.de_json(update_json, tg_app.bot)
     
-    # Hər gələn webhook update-ni initialize olunmuş tətbiqə ötürürük
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    # Yeni loop yaratmaq əvəzinə qlobal loop-dan istifadə edirik
     loop.run_until_complete(tg_app.process_update(update))
-    loop.close()
     
     return "OK", 200
 
