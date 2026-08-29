@@ -1,57 +1,237 @@
+"""
+AI Xəbər Botu — Telegram + Gemini (Google Search Grounding)
+=============================================================
+
+Xüsusiyyətlər:
+  - Webhook (Render üçün), secret-token ilə qorunur
+  - Link-based access control: yalnız /invite ilə yaradılan tokendən
+    keçən istifadəçilər botdan istifadə edə bilər
+  - Admin əmrləri: /invite, /users, /revoke
+  - Hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə
+    avtomatik xülasə göndərilir
+  - Tək event loop (background thread) + Flask webhook inteqrasiyası
+  - Uzun mesajlar Telegram-ın 4096 simvol limitinə görə bölünür
+
+VACİB (Render üçün): Start Command-də mütləq TƏK worker olmalıdır,
+əks halda scheduler hər worker-də ayrıca işləyib eyni mesajı bir
+neçə dəfə göndərər:
+
+    gunicorn --workers 1 --threads 4 --timeout 120 app:app
+
+Lazımi mühit dəyişənləri (Render > Environment):
+    GEMINI_API_KEY          - Gemini API açarı
+    TELEGRAM_BOT_TOKEN      - BotFather-dan alınan token
+    TELEGRAM_WEBHOOK_SECRET - özünüz seçdiyiniz təsadüfi uzun sətir
+                              (məs: `openssl rand -hex 24` ilə yaradın)
+    WEBHOOK_URL             - https://<render-app-adiniz>.onrender.com/telegram
+    ADMIN_USER_ID           - sizin Telegram numeric user id-niz
+                              (öyrənmək üçün @userinfobot-a yazın)
+    DEFAULT_CATEGORY        - (könüllü) avtomatik göndərişdə istifadə
+                              olunacaq kateqoriya, default: cat_azerbaijan
+    ALLOWED_USERS_FILE      - (könüllü) icazəli istifadəçilərin
+                              saxlandığı fayl, default: allowed_users.json
+
+QEYD: Render-in pulsuz planında disk müvəqqətidir (hər yenidən
+deploy-da silinir). Əgər icazəli istifadəçi siyahısının deploylar
+arasında qalmasını istəyirsinizsə, Render-də "Persistent Disk"
+qoşun və ALLOWED_USERS_FILE-i o disk üzərindəki yola göstərin
+(məs: /var/data/allowed_users.json), və ya ADMIN_USER_ID-dən başqa
+hər dəfə yenidən /invite yaratmağa hazır olun.
+"""
+
 import os
+import json
+import asyncio
 import logging
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+import secrets
+import threading
+from pathlib import Path
+from datetime import datetime, timedelta
+
+import pytz
+from flask import Flask, request, abort
+from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
+from telegram.error import TelegramError
 from google import genai
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
 
-logging.basicConfig(level=logging.INFO)
+# --------------------------------------------------------------------------
+# Loqlama
+# --------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("news_bot")
 
+# --------------------------------------------------------------------------
+# Mühit dəyişənləri və fail-fast yoxlama
+# --------------------------------------------------------------------------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # məs: https://xyz.onrender.com/telegram
+ADMIN_USER_ID_RAW = os.environ.get("ADMIN_USER_ID")
+DEFAULT_CATEGORY = os.environ.get("DEFAULT_CATEGORY", "cat_azerbaijan")
+ALLOWED_USERS_FILE = Path(os.environ.get("ALLOWED_USERS_FILE", "allowed_users.json"))
+INVITE_TTL_MINUTES = int(os.environ.get("INVITE_TTL_MINUTES", "60"))
 
-# Render tərəfindən verilən Xarici URL (məsələn: https://news-bot-vg5m.onrender.com)
-RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL")
+_required = {
+    "GEMINI_API_KEY": GEMINI_API_KEY,
+    "TELEGRAM_BOT_TOKEN": TELEGRAM_BOT_TOKEN,
+    "TELEGRAM_WEBHOOK_SECRET": TELEGRAM_WEBHOOK_SECRET,
+    "WEBHOOK_URL": WEBHOOK_URL,
+    "ADMIN_USER_ID": ADMIN_USER_ID_RAW,
+}
+_missing = [name for name, val in _required.items() if not val]
+if _missing:
+    raise RuntimeError(
+        f"Aşağıdakı mühit dəyişənləri təyin edilməyib: {', '.join(_missing)}. "
+        "Render > Environment bölməsindən əlavə edin."
+    )
 
+try:
+    ADMIN_USER_ID = int(ADMIN_USER_ID_RAW)
+except ValueError:
+    raise RuntimeError("ADMIN_USER_ID rəqəm olmalıdır (Telegram numeric user id).")
+
+# --------------------------------------------------------------------------
+# Kateqoriyalar (bbc.com səhvi düzəldildi)
+# --------------------------------------------------------------------------
 CATEGORIES = {
     "cat_azerbaijan": {
         "name": "🇦🇿 Azərbaycan",
-        "domains": "report.az, trend.az, apa.az, azertag.az, azernews.az, caliber.az, president.az, mfa.gov.az"
+        "domains": "report.az, trend.az, apa.az, azertag.az, azernews.az, caliber.az, president.az, mfa.gov.az",
     },
     "cat_world": {
         "name": "🌐 Dünya",
-        "domains": "reuters.com, apnews.com, bcc.com, aljazeera.com, cnn.com, theguardian.com, dw.com, france24.com"
+        "domains": "reuters.com, apnews.com, bbc.com, aljazeera.com, cnn.com, theguardian.com, dw.com, france24.com",
     },
     "cat_tech": {
         "name": "💻 Texnologiya",
-        "domains": "techcrunch.com, theverge.com, wired.com, engadget.com, arstechnica.com, zdnet.com"
+        "domains": "techcrunch.com, theverge.com, wired.com, engadget.com, arstechnica.com, zdnet.com",
     },
     "cat_ai": {
         "name": "🤖 Süni İntellekt",
-        "domains": "theverge.com, techcrunch.com, wired.com, venturebeat.com, openai.com, deepmind.google"
+        "domains": "theverge.com, techcrunch.com, wired.com, venturebeat.com, openai.com, deepmind.google",
     },
     "cat_business": {
         "name": "📊 Biznes və Maliyyə",
-        "domains": "bloomberg.com, ft.com, wsj.com, cnbc.com, forbes.com, finance.yahoo.com"
+        "domains": "bloomberg.com, ft.com, wsj.com, cnbc.com, forbes.com, finance.yahoo.com",
     },
     "cat_science": {
         "name": "🔬 Elm və Təbiət",
-        "domains": "nature.com, sciencemag.org, sciencedaily.com, newscientist.com, nasa.gov"
+        "domains": "nature.com, sciencemag.org, sciencedaily.com, newscientist.com, nasa.gov",
     },
     "cat_sports": {
         "name": "⚽ İdman",
-        "domains": "espn.com, bcc.com/sport, cbssports.com, skysports.com, uefa.com, fifa.com"
+        "domains": "espn.com, bbc.com/sport, cbssports.com, skysports.com, uefa.com, fifa.com",
     },
     "cat_crypto": {
         "name": "🪙 Kriptovalyuta",
-        "domains": "coindesk.com, cointelegraph.com, decrypt.co, theblock.co"
-    }
+        "domains": "coindesk.com, cointelegraph.com, decrypt.co, theblock.co",
+    },
 }
 
-def get_news_summary_by_category(category_key):
-    if not GEMINI_API_KEY:
-        logging.error("GEMINI_API_KEY təyin edilməyib!")
-        return None
-     
+if DEFAULT_CATEGORY not in CATEGORIES:
+    logger.warning(
+        "DEFAULT_CATEGORY (%s) tanınmır, 'cat_azerbaijan' istifadə olunacaq.",
+        DEFAULT_CATEGORY,
+    )
+    DEFAULT_CATEGORY = "cat_azerbaijan"
+
+TELEGRAM_MAX_LEN = 4096
+
+# --------------------------------------------------------------------------
+# İcazəli istifadəçilər (link-based access) — JSON fayl üzərində saxlanılır
+# --------------------------------------------------------------------------
+_allowed_lock = threading.Lock()
+
+
+def _load_allowed_users() -> set:
+    if ALLOWED_USERS_FILE.exists():
+        try:
+            data = json.loads(ALLOWED_USERS_FILE.read_text(encoding="utf-8"))
+            return set(int(uid) for uid in data)
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            logger.error("allowed_users faylı oxunmadı (%s), boş siyahı ilə başlanılır.", exc)
+    return set()
+
+
+def _save_allowed_users(users: set) -> None:
+    try:
+        ALLOWED_USERS_FILE.write_text(
+            json.dumps(sorted(users)), encoding="utf-8"
+        )
+    except OSError as exc:
+        logger.error("allowed_users faylına yazıla bilmədi: %s", exc)
+
+
+_allowed_users = _load_allowed_users()
+
+# Aktiv (istifadə olunmamış) invite token-lər: token -> vaxt bitmə anı (UTC)
+_pending_invites: dict[str, datetime] = {}
+_invites_lock = threading.Lock()
+
+
+def is_allowed(user_id: int) -> bool:
+    if user_id == ADMIN_USER_ID:
+        return True
+    with _allowed_lock:
+        return user_id in _allowed_users
+
+
+def grant_access(user_id: int) -> None:
+    with _allowed_lock:
+        _allowed_users.add(user_id)
+        _save_allowed_users(_allowed_users)
+
+
+def revoke_access(user_id: int) -> bool:
+    with _allowed_lock:
+        if user_id in _allowed_users:
+            _allowed_users.discard(user_id)
+            _save_allowed_users(_allowed_users)
+            return True
+        return False
+
+
+def create_invite_token() -> str:
+    token = secrets.token_urlsafe(16)
+    expires_at = datetime.utcnow() + timedelta(minutes=INVITE_TTL_MINUTES)
+    with _invites_lock:
+        _pending_invites[token] = expires_at
+    return token
+
+
+def consume_invite_token(token: str) -> bool:
+    with _invites_lock:
+        expires_at = _pending_invites.get(token)
+        if expires_at is None:
+            return False
+        if datetime.utcnow() > expires_at:
+            del _pending_invites[token]
+            return False
+        del _pending_invites[token]
+        return True
+
+
+# --------------------------------------------------------------------------
+# Gemini ilə xəbər xülasəsi
+# --------------------------------------------------------------------------
+_gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+def _fetch_news_summary_sync(category_key: str) -> str | None:
+    """Sinxron Gemini çağırışı. Yalnız asyncio.to_thread() vasitəsilə çağırılmalıdır."""
     cat_info = CATEGORIES.get(category_key, CATEGORIES["cat_world"])
     cat_name = cat_info["name"]
     domains = cat_info["domains"]
@@ -65,63 +245,290 @@ def get_news_summary_by_category(category_key):
     )
 
     try:
-        ai_client = genai.Client(api_key=GEMINI_API_KEY)
-        response = ai_client.models.generate_content(
+        response = _gemini_client.models.generate_content(
             model="gemini-2.5-flash",
             contents=prompt,
-            config={
-                'tools': [{'google_search': {}}]
-            }
+            config={"tools": [{"google_search": {}}]},
         )
         return response.text
-    except Exception as e:
-        logging.error(f"Gemini API xətası: {e}")
+    except Exception:
+        logger.exception("Gemini API xətası (kateqoriya=%s)", category_key)
         return None
 
-def get_main_keyboard():
+
+async def get_news_summary_by_category(category_key: str) -> str | None:
+    """Sinxron Gemini çağırışını ayrı thread-də işə salır ki, event loop bloklanmasın."""
+    return await asyncio.to_thread(_fetch_news_summary_sync, category_key)
+
+
+def split_message(text: str, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
+    """Telegram-ın 4096 simvol limitinə görə mesajı sətir sərhədlərindən bölür."""
+    if len(text) <= limit:
+        return [text]
+
+    chunks = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            if current:
+                chunks.append(current)
+            # Tək sətir özü limitdən uzundursa, məcburi kəsirik
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+# --------------------------------------------------------------------------
+# Klaviatura
+# --------------------------------------------------------------------------
+def get_main_keyboard() -> InlineKeyboardMarkup:
     keyboard = []
     keys = list(CATEGORIES.keys())
     for i in range(0, len(keys), 2):
         row = [InlineKeyboardButton(CATEGORIES[keys[i]]["name"], callback_data=keys[i])]
         if i + 1 < len(keys):
-            row.append(InlineKeyboardButton(CATEGORIES[keys[i+1]]["name"], callback_data=keys[i+1]))
+            row.append(InlineKeyboardButton(CATEGORIES[keys[i + 1]]["name"], callback_data=keys[i + 1]))
         keyboard.append(row)
     return InlineKeyboardMarkup(keyboard)
 
+
+# --------------------------------------------------------------------------
+# Telegram handler-ləri
+# --------------------------------------------------------------------------
+ACCESS_DENIED_TEXT = (
+    "🚫 Bu bot yalnız dəvət linki ilə istifadə oluna bilər.\n"
+    "Zəhmət olmasa botu sizə göndərən şəxsdən dəvət linki istəyin."
+)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    if not is_allowed(user_id):
+        # Deep-link vasitəsilə invite token gəlibmi? (t.me/BotAdi?start=TOKEN)
+        token = context.args[0] if context.args else None
+        if token and consume_invite_token(token):
+            grant_access(user_id)
+            logger.info("Yeni istifadəçiyə icazə verildi: %s", user_id)
+        else:
+            await update.message.reply_text(ACCESS_DENIED_TEXT)
+            return
+
     welcome_text = (
         "Salam! 🤖 Mən sizin fərdiləşdirilmiş AI Xəbər Botunuzam.\n\n"
-        "Aşağıdakı kateqoriyalardan birini seçərək həmin sahə üzrə ən son dünya və yerli xəbərləri əldə edə bilərsiniz:"
+        "Aşağıdakı kateqoriyalardan birini seçərək həmin sahə üzrə ən son dünya "
+        "və yerli xəbərləri əldə edə bilərsiniz:"
     )
     await update.message.reply_text(welcome_text, reply_markup=get_main_keyboard())
 
+
 async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    user_id = query.from_user.id
+
+    if not is_allowed(user_id):
+        await query.answer("Giriş icazəniz yoxdur.", show_alert=True)
+        return
+
     await query.answer()
-
     cat_name = CATEGORIES.get(query.data, {"name": "Xəbər"})["name"]
-    await query.edit_message_text(f"⏳ '{cat_name}' kateqoriyası üzrə ən son xəbərlər axtarılır...")
-    
-    summary = get_news_summary_by_category(query.data)
-    text = summary if summary else "Xəbərləri almaq mümkün olmadı."
-    
-    await query.edit_message_text(text, reply_markup=get_main_keyboard(), disable_web_page_preview=True)
 
-def main():
-    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    try:
+        await query.edit_message_text(f"⏳ '{cat_name}' kateqoriyası üzrə ən son xəbər axtarılır...")
+    except TelegramError:
+        pass  # eyni mətnə edit etməyə çalışsa Telegram xəta verə bilər, əhəmiyyətsizdir
 
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CallbackQueryHandler(button_click))
+    summary = await get_news_summary_by_category(query.data)
+    text = summary if summary else "⚠️ Xəbərləri almaq mümkün olmadı, bir az sonra yenidən cəhd edin."
 
-    port = int(os.environ.get("PORT", 10000))
-    
-    # Render-də birbaşa qüsursuz işləyən webhook quraşdırması
-    application.run_webhook(
-        listen="0.0.0.0",
-        port=port,
-        webhook_url=f"{RENDER_EXTERNAL_URL}/telegram",
-        url_path="telegram"
+    chunks = split_message(text)
+    try:
+        await query.edit_message_text(
+            chunks[0], reply_markup=get_main_keyboard(), disable_web_page_preview=True
+        )
+        for extra in chunks[1:]:
+            await context.bot.send_message(
+                chat_id=query.message.chat_id, text=extra, disable_web_page_preview=True
+            )
+    except TelegramError:
+        logger.exception("Mesaj göndərilərkən Telegram xətası (chat_id=%s)", query.message.chat_id)
+
+
+async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_USER_ID:
+        return  # sükutla yox say — botun admin əmrlərinin varlığını sızdırmırıq
+
+    token = create_invite_token()
+    bot_username = context.bot_data.get("bot_username")
+    link = f"https://t.me/{bot_username}?start={token}"
+    await update.message.reply_text(
+        f"✅ Dəvət linki yaradıldı ({INVITE_TTL_MINUTES} dəqiqə etibarlıdır, tək istifadəlikdir):\n{link}"
     )
 
+
+async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+    with _allowed_lock:
+        users = sorted(_allowed_users)
+    text = "İcazəli istifadəçilər:\n" + ("\n".join(str(u) for u in users) if users else "(heç kim yoxdur)")
+    await update.message.reply_text(text)
+
+
+async def revoke_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_USER_ID:
+        return
+    if not context.args:
+        await update.message.reply_text("İstifadə: /revoke <user_id>")
+        return
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("user_id rəqəm olmalıdır.")
+        return
+    if revoke_access(target_id):
+        await update.message.reply_text(f"🗑️ İstifadəçi {target_id} üçün icazə ləğv edildi.")
+    else:
+        await update.message.reply_text("Bu ID icazəli istifadəçilər arasında tapılmadı.")
+
+
+async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Update emalı zamanı xəta: %s", context.error, exc_info=context.error)
+
+
+# --------------------------------------------------------------------------
+# Application qurulması
+# --------------------------------------------------------------------------
+tg_app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+tg_app.add_handler(CommandHandler("start", start_command))
+tg_app.add_handler(CommandHandler("invite", invite_command))
+tg_app.add_handler(CommandHandler("users", users_command))
+tg_app.add_handler(CommandHandler("revoke", revoke_command))
+tg_app.add_handler(CallbackQueryHandler(button_click))
+tg_app.add_error_handler(error_handler)
+
+# --------------------------------------------------------------------------
+# Tək, daimi event loop (background thread) — bütün async əməliyyatlar buradan keçir
+# --------------------------------------------------------------------------
+_loop = asyncio.new_event_loop()
+
+
+def _run_loop_forever():
+    asyncio.set_event_loop(_loop)
+    _loop.run_forever()
+
+
+_loop_thread = threading.Thread(target=_run_loop_forever, daemon=True)
+_loop_thread.start()
+
+
+def run_coro(coro, timeout: float | None = None):
+    """Background loop-da bir coroutine işə salır. timeout verilsə nəticəni gözləyir."""
+    future = asyncio.run_coroutine_threadsafe(coro, _loop)
+    if timeout is not None:
+        return future.result(timeout=timeout)
+    return future
+
+
+async def _startup():
+    await tg_app.initialize()
+    me = await tg_app.bot.get_me()
+    tg_app.bot_data["bot_username"] = me.username
+    await tg_app.bot.set_webhook(url=WEBHOOK_URL, secret_token=TELEGRAM_WEBHOOK_SECRET)
+    logger.info("Webhook quruldu: %s (bot: @%s)", WEBHOOK_URL, me.username)
+
+
+run_coro(_startup(), timeout=30)
+
+# --------------------------------------------------------------------------
+# Scheduler — hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə göndərir
+# --------------------------------------------------------------------------
+baku_tz = pytz.timezone("Asia/Baku")
+
+
+async def _broadcast_scheduled_news():
+    summary = await get_news_summary_by_category(DEFAULT_CATEGORY)
+    if not summary:
+        logger.warning("Planlaşdırılmış xülasə alınmadı, göndəriş atlanıldı.")
+        return
+
+    chunks = split_message(summary)
+    with _allowed_lock:
+        recipients = set(_allowed_users) | {ADMIN_USER_ID}
+
+    for chat_id in recipients:
+        try:
+            for i, chunk in enumerate(chunks):
+                await tg_app.bot.send_message(
+                    chat_id=chat_id,
+                    text=chunk if i > 0 else f"🕒 Planlaşdırılmış xülasə:\n\n{chunk}",
+                    disable_web_page_preview=True,
+                )
+        except TelegramError:
+            logger.exception("Planlaşdırılmış mesaj göndərilmədi (chat_id=%s)", chat_id)
+
+
+def scheduled_job():
+    try:
+        run_coro(_broadcast_scheduled_news(), timeout=120)
+    except Exception:
+        logger.exception("Planlaşdırılmış tapşırıq icra edilərkən xəta baş verdi.")
+
+
+scheduler = BackgroundScheduler(daemon=True, timezone=baku_tz)
+scheduler.add_job(
+    scheduled_job,
+    trigger=CronTrigger(hour="0,3,6,9,12,15,18,21", minute=0, timezone=baku_tz),
+    id="broadcast_news_every_3h",
+    replace_existing=True,
+)
+scheduler.start()
+
+# --------------------------------------------------------------------------
+# Flask
+# --------------------------------------------------------------------------
+app = Flask(__name__)
+
+
+@app.route("/")
+def home():
+    return "Bot və Kateqoriya sistemi aktivdir!", 200
+
+
+@app.route("/telegram", methods=["POST"])
+def telegram_webhook():
+    secret_header = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+    if secret_header != TELEGRAM_WEBHOOK_SECRET:
+        logger.warning("Yanlış webhook secret token ilə sorğu gəldi (IP: %s)", request.remote_addr)
+        abort(403)
+
+    try:
+        update_json = request.get_json(force=True)
+    except Exception:
+        logger.warning("Webhook-a yanlış formatlı JSON göndərildi.")
+        return "Bad Request", 400
+
+    update = Update.de_json(update_json, tg_app.bot)
+
+    future = asyncio.run_coroutine_threadsafe(tg_app.process_update(update), _loop)
+
+    def _log_exception(fut):
+        exc = fut.exception()
+        if exc:
+            logger.error("Update emalı zamanı gözlənilməyən xəta: %s", exc, exc_info=exc)
+
+    future.add_done_callback(_log_exception)
+
+    return "OK", 200
+
+
 if __name__ == "__main__":
-    main()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
