@@ -1,6 +1,6 @@
-flask>=3.0.0
-python-telegram-bot>=21.0
-google-genai>=0.3.0
-apscheduler>=3.10.4
-pytz>=2024.1
-gunicorn>=22.0.0
+flask
+python-telegram-bot
+xai-sdk
+apscheduler
+pytz
+gunicorn
