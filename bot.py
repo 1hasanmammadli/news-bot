@@ -4,7 +4,6 @@ import logging
 from flask import Flask
 from telegram import Bot
 from google import genai
-from google.genai import types
 
 logging.basicConfig(level=logging.INFO)
 
@@ -14,13 +13,14 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
-tg_bot = Bot(token=TELEGRAM_BOT_TOKEN)
-
 def get_news_summary():
+    if not GEMINI_API_KEY:
+        logging.error("GEMINI_API_KEY təyin edilməyib!")
+        return None
     try:
+        ai_client = genai.Client(api_key=GEMINI_API_KEY)
         response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.6-flash",
             contents="Bugünkü mühüm dünya və texnologiya xəbərlərini tap və Azərbaycan dilində qısa, aydın bəndlər şəklində xülasə et."
         )
         return response.text
@@ -29,6 +29,10 @@ def get_news_summary():
         return None
 
 async def send_telegram_message(text):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logging.error("Telegram konfiqurasiyası əskikdir!")
+        return
+    tg_bot = Bot(token=TELEGRAM_BOT_TOKEN)
     async with tg_bot:
         await tg_bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=text)
 
