@@ -7,10 +7,12 @@ Xüsusiyyətlər:
   - Link-based access control: yalnız /invite ilə yaradılan tokendən
     keçən istifadəçilər botdan istifadə edə bilər
   - Admin əmrləri: /invite, /users, /revoke
-  - Hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə
-    avtomatik xülasə göndərilir
+  - Hər 3 saatdan bir (Bakı vaxtı) BÜTÜN kateqoriyalar üzrə ən son
+    breaking TOP 3 xəbər bütün icazəli istifadəçilərə göndərilir
   - Grok-un daxili Web Search aləti ilə CANLI internet axtarışı —
     xülasələr ən son (bugünkü/dünənki) hadisələrə əsaslanır
+  - Cavablar strukturlaşdırılmış, oxunaqlı formatda (Telegram HTML,
+    başlıq + qısa izah + mənbə + vaxt), az sayda emoji ilə
   - Tək event loop (background thread) + Flask webhook inteqrasiyası,
     fork-dan sonra (preload_app aktiv olan mühitlərdə) loop-un özünü
     avtomatik sağaltması ilə
@@ -30,12 +32,12 @@ Lazımi mühit dəyişənləri (Render > Environment):
     WEBHOOK_URL             - https://<render-app-adiniz>.onrender.com/telegram
     ADMIN_USER_ID           - sizin Telegram numeric user id-niz
                               (öyrənmək üçün @userinfobot-a yazın)
-    DEFAULT_CATEGORY        - (könüllü) avtomatik göndərişdə istifadə
-                              olunacaq kateqoriya, default: cat_azerbaijan
+    DEFAULT_CATEGORY        - (könüllü) artıq yalnız fallback üçün
+                              istifadə olunur, default: cat_azerbaijan
     ALLOWED_USERS_FILE      - (könüllü) icazəli istifadəçilərin
                               saxlandığı fayl, default: allowed_users.json
     GROK_MODEL              - (könüllü) istifadə olunacaq Grok modeli,
-                              default: grok-4.6
+                              default: grok-4.3
 
 QEYD: Render-in pulsuz planında disk müvəqqətidir (hər yenidən
 deploy-da silinir). Əgər icazəli istifadəçi siyahısının deploylar
@@ -92,7 +94,7 @@ ADMIN_USER_ID_RAW = os.environ.get("ADMIN_USER_ID")
 DEFAULT_CATEGORY = os.environ.get("DEFAULT_CATEGORY", "cat_azerbaijan")
 ALLOWED_USERS_FILE = Path(os.environ.get("ALLOWED_USERS_FILE", "allowed_users.json"))
 INVITE_TTL_MINUTES = int(os.environ.get("INVITE_TTL_MINUTES", "60"))
-GROK_MODEL = os.environ.get("GROK_MODEL", "grok-4.6")
+GROK_MODEL = os.environ.get("GROK_MODEL", "grok-4.3")
 
 _required = {
     "XAI_API_KEY": XAI_API_KEY,
@@ -119,7 +121,13 @@ except ValueError:
 CATEGORIES = {
     "cat_azerbaijan": {
         "name": "🇦🇿 Azərbaycan",
-        "domains": "report.az, trend.az, apa.az, azertag.az, azernews.az, caliber.az, president.az, mfa.gov.az",
+        "domains": (
+            "report.az, trend.az, apa.az, azertag.az, azernews.az, caliber.az, "
+            "president.az, mfa.gov.az, oxu.az, qafqazinfo.az, baku.ws, milli.az, "
+            "haqqin.az, bizim.media, teleqraf.com, yenisabah.az, musavat.com, "
+            "axar.az, 1news.az, demokrat.az, moderator.az, publika.az, lent.az, "
+            "day.az, kulis.az, yeniavaz.com, news24.az, toplum.tv"
+        ),
     },
     "cat_world": {
         "name": "🌐 Dünya",
@@ -159,6 +167,7 @@ if DEFAULT_CATEGORY not in CATEGORIES:
     DEFAULT_CATEGORY = "cat_azerbaijan"
 
 TELEGRAM_MAX_LEN = 4096
+SCHEDULED_TOP_N = 3  # hər kateqoriya üçün planlaşdırılmış göndərişdə neçə breaking xəbər
 
 # --------------------------------------------------------------------------
 # İcazəli istifadəçilər (link-based access) — JSON fayl üzərində saxlanılır
@@ -240,25 +249,42 @@ def consume_invite_token(token: str) -> bool:
 _xai_client = XAIClient(api_key=XAI_API_KEY)
 
 
-def _fetch_news_summary_sync(category_key: str) -> str | None:
+def _build_news_prompt(cat_name: str, domains: str, top_n: int | None) -> str:
+    """Grok üçün strukturlaşdırılmış, Telegram HTML-ə uyğun format tələb edən prompt qurur."""
+    if top_n:
+        count_instr = (
+            f"Yalnız ən son, HƏQİQƏTƏN breaking (təzə) statuslu TOP {top_n} xəbəri seç. "
+            f"Əgər {top_n}-dan az əhəmiyyətli breaking xəbər tapa bilmirsənsə, yalnız "
+            "tapdığın qədərini ver, boş yer üçün uydurma xəbər yazma."
+        )
+    else:
+        count_instr = "Ən vacib bir neçə (təxminən 4-8 arası) son xəbəri seç."
+
+    return (
+        f"Sən peşəkar xəbər analitikisən. Veb axtarışı aləti vasitəsilə "
+        f"'{cat_name}' kateqoriyası üzrə son 24-48 saatın ən vacib xəbərlərini tap.\n\n"
+        f"{count_instr}\n\n"
+        f"Xüsusilə bu mənbələrə fokuslan (mümkün olduqda, amma məhdud deyil): {domains}.\n\n"
+        "HƏR XƏBƏR ÜÇÜN DƏQİQ AŞAĞIDAKI FORMATDAN İSTİFADƏ ET (bu, Telegram HTML "
+        "formatlamasıdır — yalnız <b> və <i> teqlərindən istifadə et, **, ##, - kimi "
+        "markdown işarələri İŞLƏTMƏ):\n\n"
+        "🔹 <b>Xəbərin qısa və konkret başlığı</b>\n"
+        "Xəbərin 1-2 cümləlik izahı, sadə və aydın Azərbaycan dilində.\n"
+        "📰 <i>Mənbə: sayt-adı.az</i>  •  🕓 <i>təxmini vaxt (məs: 2 saat əvvəl / bu gün / dünən)</i>\n"
+        "\n"
+        "Xəbərlər arasında mütləq bir boş sətir qoy ki, vizual olaraq aydın ayrılsınlar. "
+        "Mətn daxilində & < > simvolları keçirsə, onları HTML-ə uyğun escape et "
+        "(&amp; &lt; &gt;), əks halda mesaj göndərilməyəcək. Uydurma xəbər, tarix və ya "
+        "rəqəm yazma — əmin olmadığın məlumatı ehtiyatla, ümumi şəkildə ifadə et."
+    )
+
+
+def _fetch_news_summary_sync(category_key: str, top_n: int | None = None) -> str | None:
     """Sinxron Grok çağırışı. Yalnız asyncio.to_thread() vasitəsilə çağırılmalıdır."""
     cat_info = CATEGORIES.get(category_key, CATEGORIES["cat_world"])
     cat_name = cat_info["name"]
     domains = cat_info["domains"]
-
-    prompt = (
-        f"Sən bir xəbər analitikisən. Veb axtarışı aləti vasitəsilə "
-        f"'{cat_name}' kateqoriyası üzrə son 24-48 saatın ən vacib "
-        f"xəbərlərini və inkişaflarını tap.\n\n"
-        f"Xüsusilə bu mənbələrə fokuslan (mümkün olduqda, amma məhdud "
-        f"deyil): {domains}.\n\n"
-        "Tapdığın məlumatlara əsaslanaraq Azərbaycan dilində qısa, aydın "
-        "bəndlər şəklində xülasə hazırla. Hər bəndin sonunda mənbəni "
-        "(sayt adını) mötərizədə qeyd et, məs: (report.az). Uydurma xəbər "
-        "yaratma — yalnız faktiki tapdığın məlumatlardan istifadə et. Əgər "
-        "müəyyən bir mövzuda etibarlı məlumat tapa bilmirsənsə, bunu "
-        "bildir və o mövzunu keç."
-    )
+    prompt = _build_news_prompt(cat_name, domains, top_n)
 
     try:
         chat = _xai_client.chat.create(
@@ -273,9 +299,9 @@ def _fetch_news_summary_sync(category_key: str) -> str | None:
         return None
 
 
-async def get_news_summary_by_category(category_key: str) -> str | None:
+async def get_news_summary_by_category(category_key: str, top_n: int | None = None) -> str | None:
     """Sinxron Grok çağırışını ayrı thread-də işə salır ki, event loop bloklanmasın."""
-    return await asyncio.to_thread(_fetch_news_summary_sync, category_key)
+    return await asyncio.to_thread(_fetch_news_summary_sync, category_key, top_n)
 
 
 def split_message(text: str, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
@@ -300,6 +326,40 @@ def split_message(text: str, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
     if current:
         chunks.append(current)
     return chunks
+
+
+# --------------------------------------------------------------------------
+# Telegram-a təhlükəsiz göndəriş — HTML parse xətası olsa, plain mətnə keçir
+# --------------------------------------------------------------------------
+async def _safe_edit_message(query, text: str, reply_markup=None) -> None:
+    try:
+        await query.edit_message_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except TelegramError:
+        logger.warning("HTML formatı ilə edit uğursuz oldu, plain mətnlə cəhd edilir.")
+        try:
+            await query.edit_message_text(
+                text, reply_markup=reply_markup, disable_web_page_preview=True
+            )
+        except TelegramError:
+            logger.exception("Mesaj edit edilə bilmədi (chat_id=%s)", query.message.chat_id)
+
+
+async def _safe_send_message(bot, chat_id, text: str) -> None:
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except TelegramError:
+        logger.warning("HTML formatı ilə göndəriş uğursuz oldu (chat_id=%s), plain mətnlə cəhd edilir.", chat_id)
+        await bot.send_message(chat_id=chat_id, text=text, disable_web_page_preview=True)
 
 
 # --------------------------------------------------------------------------
@@ -367,16 +427,9 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = summary if summary else "⚠️ Xəbərləri almaq mümkün olmadı, bir az sonra yenidən cəhd edin."
 
     chunks = split_message(text)
-    try:
-        await query.edit_message_text(
-            chunks[0], reply_markup=get_main_keyboard(), disable_web_page_preview=True
-        )
-        for extra in chunks[1:]:
-            await context.bot.send_message(
-                chat_id=query.message.chat_id, text=extra, disable_web_page_preview=True
-            )
-    except TelegramError:
-        logger.exception("Mesaj göndərilərkən Telegram xətası (chat_id=%s)", query.message.chat_id)
+    await _safe_edit_message(query, chunks[0], reply_markup=get_main_keyboard())
+    for extra in chunks[1:]:
+        await _safe_send_message(context.bot, query.message.chat_id, extra)
 
 
 async def invite_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -535,48 +588,72 @@ def run_coro(coro, timeout: float | None = None):
 _ensure_loop_running()
 
 # --------------------------------------------------------------------------
-# Scheduler — hər 3 saatdan bir (Bakı vaxtı) bütün icazəli istifadəçilərə göndərir
+# Scheduler — hər 3 saatdan bir (Bakı vaxtı) BÜTÜN kateqoriyalar üzrə
+# breaking TOP 3 xəbəri bütün icazəli istifadəçilərə göndərir
 # --------------------------------------------------------------------------
 baku_tz = pytz.timezone("Asia/Baku")
 
 
 async def _broadcast_scheduled_news():
-    summary = await get_news_summary_by_category(DEFAULT_CATEGORY)
-    if not summary:
-        logger.warning("Planlaşdırılmış xülasə alınmadı, göndəriş atlanıldı.")
+    # Bütün kateqoriyalar üçün eyni anda (paralel) sorğu göndəririk ki,
+    # 8 ardıcıl Grok çağırışı əvəzinə ümumi gözləmə vaxtı qısa olsun.
+    category_keys = list(CATEGORIES.keys())
+    results = await asyncio.gather(
+        *[get_news_summary_by_category(key, top_n=SCHEDULED_TOP_N) for key in category_keys],
+        return_exceptions=True,
+    )
+
+    sections = []
+    for cat_key, result in zip(category_keys, results):
+        if isinstance(result, Exception) or not result:
+            logger.warning("Planlaşdırılmış xülasə: '%s' kateqoriyası üçün nəticə alınmadı.", cat_key)
+            continue
+        cat_name = CATEGORIES[cat_key]["name"]
+        sections.append(f"<b>{cat_name}</b>\n\n{result}")
+
+    if not sections:
+        logger.warning("Heç bir kateqoriya üçün xülasə alınmadı, göndəriş tamamilə atlanıldı.")
         return
 
-    chunks = split_message(summary)
+    now_str = datetime.now(baku_tz).strftime("%d.%m.%Y, %H:%M")
+    header = f"🕒 <b>Planlaşdırılmış xəbər xülasəsi</b> — {now_str} (Bakı vaxtı)\n"
+    separator = "\n➖➖➖➖➖➖➖➖➖➖\n\n"
+    full_text = header + "\n" + separator.join(sections)
+
+    chunks = split_message(full_text)
     with _allowed_lock:
         recipients = set(_allowed_users) | {ADMIN_USER_ID}
 
     for chat_id in recipients:
         try:
-            for i, chunk in enumerate(chunks):
-                await tg_app.bot.send_message(
-                    chat_id=chat_id,
-                    text=chunk if i > 0 else f"🕒 Planlaşdırılmış xülasə:\n\n{chunk}",
-                    disable_web_page_preview=True,
-                )
+            for chunk in chunks:
+                await _safe_send_message(tg_app.bot, chat_id, chunk)
         except TelegramError:
             logger.exception("Planlaşdırılmış mesaj göndərilmədi (chat_id=%s)", chat_id)
 
 
 def scheduled_job():
     try:
-        run_coro(_broadcast_scheduled_news(), timeout=120)
+        # 8 kateqoriya paralel sorğulandığı üçün timeout-u bir qədər geniş saxlayırıq
+        run_coro(_broadcast_scheduled_news(), timeout=280)
     except Exception:
         logger.exception("Planlaşdırılmış tapşırıq icra edilərkən xəta baş verdi.")
 
 
+# --------------------------------------------------------------------------
+# MÜVƏQQƏTİ OLARAQ SÖNDÜRÜLÜB: manual test mərhələsindəyik (yalnız düymə
+# klikləri ilə sorğu göndərilir, usage izlənilir). Lazım olanda aşağıdakı
+# 3 sətri commentdən çıxar ki, hər 3 saatdan bir avtomatik göndəriş yenidən
+# aktivləşsin.
+# --------------------------------------------------------------------------
 scheduler = BackgroundScheduler(daemon=True, timezone=baku_tz)
-scheduler.add_job(
-    scheduled_job,
-    trigger=CronTrigger(hour="0,3,6,9,12,15,18,21", minute=0, timezone=baku_tz),
-    id="broadcast_news_every_3h",
-    replace_existing=True,
-)
-scheduler.start()
+# scheduler.add_job(
+#     scheduled_job,
+#     trigger=CronTrigger(hour="0,3,6,9,12,15,18,21", minute=0, timezone=baku_tz),
+#     id="broadcast_news_every_3h",
+#     replace_existing=True,
+# )
+# scheduler.start()
 
 # --------------------------------------------------------------------------
 # Flask
