@@ -12,7 +12,7 @@ logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
 
-# Yeni API açarınızı birbaşa bura yazırıq
+# API açarınız və Telegram Tokeniniz
 GEMINI_API_KEY = "AQ.Ab8RN6KHeglucSLv-HCZ-cRwJXSLeeHrM8jHkvOssxnns1JX1w"
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 
@@ -58,7 +58,7 @@ def get_news_summary_by_category(category_key):
     if not GEMINI_API_KEY:
         logging.error("GEMINI_API_KEY təyin edilməyib!")
         return None
-    
+     
     cat_info = CATEGORIES.get(category_key, CATEGORIES["cat_world"])
     cat_name = cat_info["name"]
     domains = cat_info["domains"]
@@ -73,8 +73,9 @@ def get_news_summary_by_category(category_key):
 
     try:
         ai_client = genai.Client(api_key=GEMINI_API_KEY)
+        # Model adı gemini-2.5-flash olaraq dəyişdirildi
         response = ai_client.models.generate_content(
-            model="gemini-3.6-flash",
+            model="gemini-2.5-flash",
             contents=prompt,
             config={
                 'tools': [{'google_search': {}}]
@@ -117,7 +118,7 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
 tg_app.add_handler(CommandHandler("start", start_command))
 tg_app.add_handler(CallbackQueryHandler(button_click))
 
-# Qlobal Event Loop (Event loop xətalarını önləmək üçün)
+# Qlobal Event Loop
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
